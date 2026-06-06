@@ -1,0 +1,181 @@
+# 企业知识库智能问答系统
+
+> 基于 RAG 技术的企业年报智能问答系统，支持 12 份 PDF 财报的自然语言问答。
+> 完整搭建笔记见知乎专栏：[《企业级RAG 搭建实战》系列](https://www.zhihu.com/column/c_2041138076198631382)
+
+[![Python](https://img.shields.io/badge/Python-3.11-blue)](https://www.python.org/)
+[![FastAPI](https://img.shields.io/badge/FastAPI-0.x-green)](https://fastapi.tiangolo.com/)
+[![Streamlit](https://img.shields.io/badge/Streamlit-red)](https://streamlit.io/)
+
+---
+
+## 功能特性
+
+- **PDF 智能解析**：MinerU VLM API 将 PDF 转为 Markdown，支持超 200 页年报分页解析
+- **Small-to-Big 检索**：子块 150 tokens 做 Embedding，父块 500 tokens 做 LLM 上下文
+- **混合检索**：BM25 关键词 + 向量语义，意图驱动动态权重调整
+- **gte-rerank-v2 重排**：批量评分替代逐条 LLM 调用，耗时从 54s 降至 2s
+- **意图识别**：6 类意图分类 + 域外问题拦截 + 查询改写
+- **多轮对话**：ConversationManager 支持 5 轮对话上下文
+- **指令细分化 Prompt**：针对 financial_data / trend / comparison / business_analysis 设计专用 Prompt
+- **双界面**：Streamlit Web 界面 + FastAPI REST API
+
+## 技术栈
+
+| 组件 | 技术 |
+|------|------|
+| PDF 解析 | MinerU VLM API |
+| 文本分块 | tiktoken (cl100k_base) |
+| Embedding | DashScope text-embedding-v3 (1024 维) |
+| 向量索引 | FAISS IndexFlatIP |
+| 关键词检索 | rank_bm25 + jieba + 财经自定义词典 |
+| 重排 | DashScope gte-rerank-v2 (批量) |
+| 生成 | DashScope Qwen-Max |
+| 意图识别 | DashScope Qwen-Plus |
+| 后端 | FastAPI + Uvicorn |
+| 前端 | Streamlit |
+
+## 项目结构
+
+```
+├── app_streamlit.py          # Streamlit 界面入口
+├── src/
+│   ├── api_service.py        # FastAPI REST API (4 个端点)
+│   ├── pdf_mineru.py         # PDF 解析 (MinerU VLM)
+│   ├── text_splitter.py      # Small-to-Big 文本分块
+│   ├── ingestion.py          # 向量数据库构建 (FAISS + BM25)
+│   ├── retrieval.py          # 混合检索 + gte-rerank-v2 重排 + RAG 生成
+│   ├── query_processor.py    # 意图识别 + 查询改写 + 域外拦截
+│   ├── conversation.py       # 多轮对话历史管理
+│   └── utils.py              # 公共工具函数 (API Key 获取)
+├── config/
+│   ├── bm25_expansions.json  # BM25 查询扩展词典 (18 个术语)
+│   └── financial_dict.txt    # BM25 财经自定义词典 (27 个术语)
+├── tests/
+│   ├── test_document_integration.py  # 企业文档接入自动化测试
+│   ├── tdd_all_optimizations.py      # 全量 TDD 测试脚本
+│   ├── integration_test.py           # 集成测试
+│   ├── verify_embedding_v3.py        # Embedding 模型验证
+│   ├── verify_rerank_models.py       # 重排模型验证
+│   └── verify_rerank_and_qwenmax.py  # 重排+生成模型验证
+├── docs/                     # 项目文档
+│   ├── 快速上手指南_新开发者.md      # 新开发者入门，含架构详解、调试排错
+│   ├── 企业文档接入开发指南.md      # 新增/修改/删除企业文档的完整操作指南
+│   ├── 上线部署清单.md              # 环境确认、数据迁移、服务启动
+│   └── project_issues.md            # Bug 记录与解决方案
+├── openspec/                 # SDD 规范驱动开发文档
+│   └── changes/
+│       ├── model-upgrade/    # 第一轮迭代：模型升级
+│       └── quality-robustness-enhancement/  # 第二轮迭代：健壮性增强
+├── snippets/                 # 独立工具代码片段
+│   ├── small_to_big_chunker.py       # Small-to-Big 分块算法演示
+│   └── coverage_guarantee.py         # 覆盖率保障逻辑
+├── env                       # 环境变量配置模板（复制为 .env 后填入密钥）
+├── data/stock_data/databases/
+│   ├── chunked_reports/      # 分块数据 (12 份 JSON)
+│   └── vector_dbs/           # 向量数据库 (按公司分库)
+│       ├── 中芯国际/
+│       ├── 中国移动/
+│       ├── 中国联通/
+│       └── 中国电信/
+```
+
+## 快速开始
+
+### 1. 环境准备
+
+```bash
+# Python 3.11+
+pip install fastapi uvicorn streamlit dashscope rank-bm25 jieba faiss-cpu tiktoken python-dotenv pypdf requests
+```
+
+### 2. 配置 API Key
+
+将项目根目录下的 `env` 文件复制为 `.env`，并填入你的 API 密钥：
+
+```bash
+copy env .env
+```
+
+编辑 `.env` 文件，至少填入 `DASHSCOPE_API_KEY`（必需），如需 PDF 解析还需填入 `MINERU_API_KEY`。
+
+### 3. 构建向量数据库
+
+```bash
+# 构建所有公司的索引
+python src/ingestion.py
+
+# 构建指定公司
+python src/ingestion.py --company 中芯国际
+
+# 重建索引
+python src/ingestion.py --company 中芯国际 --rebuild
+```
+
+### 4. 启动服务
+
+**Streamlit 界面**：
+```bash
+streamlit run app_streamlit.py
+```
+
+**FastAPI 接口**：
+```bash
+uvicorn src.api_service:app --host 0.0.0.0 --port 8000
+```
+
+### 5. API 调用
+
+```bash
+# 完整问答
+curl -X POST http://localhost:8000/api/query \
+  -H "Content-Type: application/json" \
+  -d '{"query": "中国移动2024年营收是多少？"}'
+
+# 仅检索
+curl -X POST http://localhost:8000/api/retrieve \
+  -H "Content-Type: application/json" \
+  -d '{"query": "中国移动2024年营收"}'
+
+# 公司列表
+curl http://localhost:8000/api/companies
+```
+
+## 性能指标
+
+| 指标 | 值 |
+|------|-----|
+| 端到端查询耗时 | ~20s |
+| 重排耗时 | ~2s (gte-rerank-v2 批量) |
+| 支持文档数 | 12 份 PDF |
+| 支持公司数 | 4 家 (中芯国际/中国移动/中国联通/中国电信) |
+
+## 核心架构
+
+```
+用户查询
+  → QueryProcessor (意图识别 + 查询改写 + 域外拦截)
+  → HybridRetriever (混合检索: BM25 + 向量 + gte-rerank-v2 重排)
+  → RAGGenerator (Prompt 选择 + LLM 生成 + 对话记忆)
+  → 最终答案 + 来源信息 + 置信度
+```
+
+## 迭代历史
+
+| 迭代 | 变更 ID | 核心内容 |
+|------|---------|---------|
+| 第一轮 | model-upgrade | 模型升级 (Embedding v3 / gte-rerank-v2 / qwen-max)、检索权重自适应、指令细分化 Prompt |
+| 第二轮 | quality-robustness-enhancement | 代码去重、API 超时控制、对话记忆、BM25 财经词典、表格文本预处理 |
+
+详见 [迭代优化总结报告](blog/迭代优化总结报告.md)
+
+## 文档
+
+| 文档 | 说明 |
+|------|------|
+| [快速上手指南](docs/快速上手指南_新开发者.md) | 新开发者入门，含架构详解、调试排错 |
+| [企业文档接入指南](docs/企业文档接入开发指南.md) | 新增/修改/删除企业文档的完整操作指南 |
+| [上线部署清单](docs/上线部署清单.md) | 环境确认、数据迁移、服务启动、冒烟测试 |
+| [问题记录](docs/project_issues.md) | Bug 记录与解决方案 |
+
+> 更多技术博客文章（避坑指南、架构优化、测试报告等）见 [blog/](blog/) 文件夹，已发布至知乎专栏
