@@ -139,9 +139,117 @@
 
 ---
 
+## 阶段8: 对比查询候选数量优化 (P0)
+
+### 8.1 增大 per_company
+- [x] `_search_comparison` 中 `per_company` 从 `max(5, HYBRID_TOP_K // len)` 改为 `max(10, HYBRID_TOP_K)`
+- [x] 确保每家公司子查询返回足够多的候选，避免含关键数据的文档块被截断
+
+### 8.2 增大总候选上限
+- [x] 新增 `comparison_candidates_limit = max(HYBRID_TOP_K, len(mentioned_companies) * per_company)`
+- [x] 3家公司各20条时，候选上限从20增加到60
+
+### 8.3 修复候选构建逻辑
+- [x] `elif len(candidates) < HYBRID_TOP_K` 改为 `< comparison_candidates_limit`
+- [x] 避免某家公司后续结果因总候选数达20而被过早截断
+
+### 8.4 验证
+- [x] 对比查询"三家运营商营收对比"候选数从20增加到60
+- [x] 中国电信含营收数字文档块（排名#10、#16、#20）不再被截断
+- [x] 三家公司数据均正确返回
+
+---
+
+## 阶段9: 营收数据保底补充 (P0)
+
+### 9.1 实现 _ensure_numeric_data_coverage 方法
+- [x] 在 `retrieval.py` 中新增 `_ensure_numeric_data_coverage` 方法
+- [x] 定义营收关键词列表：["营业收入为", "营业收入达", "营收为", "营收达", "营业收入人民币", "营业收入达到", "全年营业收入"]
+- [x] 按公司分组检查重排后结果是否含营收数据
+
+### 9.2 营收数据补充逻辑
+- [x] 某家公司结果中无营收数据时，从 `all_scored` 中查找含营收关键词的文档块
+- [x] 找到后追加到结果中，避免该公司数据缺失
+- [x] 补充后打印日志，记录补充条数和公司名
+
+### 9.3 子查询财务数据保底
+- [x] `_search_comparison` 中截断后检查是否含关键财务数据
+- [x] 不含则从 `merged[per_company:]` 中补充含数字和财务关键词的文档块
+- [x] 最多补充2条，避免过多无关数据进入结果
+
+### 9.4 验证
+- [x] 对比查询重排后，三家公司结果均含营收数据
+- [x] 中国电信 5,236亿元、中国移动 10,408亿元、中国联通 3,896亿元 均正确提取
+- [x] 保底补充日志正确打印
+
+---
+
+## 阶段10: 检索上下文片段日志 (P1)
+
+### 10.1 _build_context 日志增强
+- [x] `_build_context` 方法中，每条上下文片段打印内容摘要
+- [x] 日志格式：公司名、来源文件、rerank分数、文本前80字符
+- [x] 方便快速定位某家公司数据缺失的原因
+
+### 10.2 验证
+- [x] 日志中正确打印6条上下文片段的内容摘要
+- [x] 文本预览长度约80字符，不影响日志可读性
+
+---
+
+## 阶段11: 查询改写支持对话上下文 (P1)
+
+### 11.1 REWRITE_PROMPT_TEMPLATE 改造
+- [x] Prompt 模板新增 `{context_section}` 占位符
+- [x] 有上下文时注入对话历史和改写指令
+- [x] 无上下文时显示"（无对话上下文）"
+
+### 11.2 _rewrite_query 方法改造
+- [x] 新增 `conversation_context` 参数，默认空字符串
+- [x] 根据是否有上下文构建不同的 `context_section`
+- [x] 打印日志记录上下文长度
+
+### 11.3 process 方法改造
+- [x] 新增 `conversation_context` 参数，默认空字符串
+- [x] 调用 `_rewrite_query` 时传入 `conversation_context`
+- [x] 更新函数文档注释
+
+### 11.4 验证
+- [x] "那联通呢" 结合上下文改写为 "中国联通2024年营收"
+- [x] 无上下文时查询改写正常执行
+
+---
+
+## 阶段12: Streamlit 对话历史同步 (P1)
+
+### 12.1 用户消息记录
+- [x] 用户提交查询后，调用 `conversation_manager.add_message("user", prompt)`
+- [x] 在 `query_processor.process()` 之前记录，确保上下文完整
+
+### 12.2 助手消息记录
+- [x] 系统生成答案后，调用 `conversation_manager.add_message("assistant", answer_summary)`
+- [x] 域外问题拦截时也记录拦截回复
+
+### 12.3 对话上下文传入
+- [x] 调用 `process()` 时传入 `conversation_context = conversation_manager.get_context_string(max_turns=3)`
+- [x] 确保查询改写能利用对话历史
+
+### 12.4 对比查询检索策略
+- [x] 对比查询（intent="comparison"）使用原始查询进行检索
+- [x] 非对比查询使用改写查询进行检索
+- [x] 避免改写查询丢失公司列表信息
+
+### 12.5 验证
+- [x] 多轮对话上下文正确传递
+- [x] 对话历史在 sidebar 正确显示
+- [x] "新对话"按钮清空对话历史
+
+---
+
 ## 版本记录
 
 | 版本 | 轮次 | 说明 |
 |------|------|------|
 | v1.0 | 第二轮 | 初始任务清单 |
 | v1.1 | 第二轮 | 全部任务完成，TDD 43/44 PASS |
+| v1.2 | 第三轮 | 新增对比查询优化、营收数据保底、查询改写对话上下文、Streamlit 对话同步 |

@@ -275,15 +275,37 @@ class BM25Retriever:
     def _expand_query(query):
         expansions_dict = BM25Retriever._load_expansions()
         parts = query
-        for key, expanded_list in expansions_dict.items():
-            if key in query:
-                if isinstance(expanded_list, list):
-                    expanded = " ".join(expanded_list)
-                else:
-                    expanded = expanded_list
-                if expanded not in query:
-                    parts = parts.replace(key, expanded)
+        # 按 key 长度降序排列，优先匹配长 key（如"营收对比"优先于"营收"）
+        sorted_keys = sorted(expansions_dict.keys(), key=len, reverse=True)
+        expanded_regions = []  # 记录已扩展的区间，防止子串被重复扩展
+        for key in sorted_keys:
+            if key not in parts:
+                continue
+            expanded_list = expansions_dict[key]
+            if isinstance(expanded_list, list):
+                expanded = " ".join(expanded_list)
+            else:
+                expanded = expanded_list
+            if expanded in parts:
+                continue
+            # 检查 key 是否在已扩展区间内，避免重复扩展
+            idx = parts.find(key)
+            while idx != -1:
+                # 检查此位置是否已被之前的扩展覆盖
+                in_expanded = False
+                for start, end in expanded_regions:
+                    if start <= idx < end:
+                        in_expanded = True
+                        break
+                if not in_expanded:
+                    parts = parts[:idx] + expanded + parts[idx + len(key):]
+                    # 记录扩展后的区间
+                    expanded_regions.append((idx, idx + len(expanded)))
                     logger.info("[BM25Retriever] 查询扩展: '%s' -> '%s'", key, expanded)
+                    # 重新搜索（因为字符串已变化）
+                    idx = parts.find(key, idx + len(expanded))
+                else:
+                    idx = parts.find(key, idx + 1)
         return parts
 
     def search(self, query, top_k=BM25_TOP_K):
@@ -294,7 +316,20 @@ class BM25Retriever:
                      query[:80] + "..." if len(query) > 80 else query, top_k)
 
         expanded_query = self._expand_query(query)
-        tokenized_query = list(jieba.cut(expanded_query))
+        # 确保查询分词时财务词典已加载
+        dict_path = Path(__file__).resolve().parent.parent / "config" / "financial_dict.txt"
+        jieba.load_userdict(str(dict_path))
+        tokenized_query_raw = list(jieba.cut(expanded_query))
+        # 分词后去重：避免扩展导致重复词，使 BM25 分数失真
+        seen = set()
+        tokenized_query = []
+        for t in tokenized_query_raw:
+            t_stripped = t.strip()
+            if t_stripped and t_stripped not in seen:
+                seen.add(t_stripped)
+                tokenized_query.append(t)
+        if len(tokenized_query) != len(tokenized_query_raw):
+            logger.info("[BM25Retriever] 分词去重: %d -> %d tokens", len(tokenized_query_raw), len(tokenized_query))
         logger.info("[BM25Retriever] 查询分词结果: %s",
                      " ".join(tokenized_query[:20]) + "..." if len(tokenized_query) > 20
                      else " ".join(tokenized_query))
@@ -303,9 +338,10 @@ class BM25Retriever:
         logger.info("[BM25Retriever] BM25 原始分数范围: [%.4f, %.4f]",
                      float(bm25_scores.min()), float(bm25_scores.max()))
 
-        top_indices = np.argsort(bm25_scores)[::-1][:top_k]
+        top_indices = np.argsort(bm25_scores)[::-1][:top_k * 3]  # 多取一些，因为同一父块有多个子块
 
         results = []
+        seen_parent_keys = set()
         for idx in top_indices:
             idx = int(idx)
             score = float(bm25_scores[idx])
@@ -324,6 +360,11 @@ class BM25Retriever:
             if not parent_text:
                 logger.warning("[BM25Retriever] 父块文本为空，parent_key: %s", parent_key)
 
+            # 按 parent_key 去重，只保留每个父块的最高分
+            if parent_key in seen_parent_keys:
+                continue
+            seen_parent_keys.add(parent_key)
+
             results.append({
                 "parent_text": parent_text,
                 "source_file": meta["source_file"],
@@ -336,10 +377,13 @@ class BM25Retriever:
                 },
             })
 
+            if len(results) >= top_k:
+                break
+
         logger.info("[BM25Retriever] BM25 检索完成，返回 %d 条结果", len(results))
         for i, r in enumerate(results[:5]):
-            logger.info("[BM25Retriever]   #%d BM25分: %.4f | 来源: %s | 页码: %s",
-                         i + 1, r["scores"]["bm25"], r["source_file"], r["pages"])
+            logger.info("[BM25Retriever]   #%d BM25分: %.4f | pk: %s | 来源: %s | 页码: %s",
+                         i + 1, r["scores"]["bm25"], r["parent_key"], r["source_file"], r["pages"])
 
         return results
 
@@ -424,9 +468,18 @@ class HybridRetriever:
                     re_top = re_merged[:3]
                     re_reranked, _ = self._llm_rerank(re_query, re_top, top_n=1)
                     if re_reranked:
-                        best = re_reranked[0]
+                        # 重新检索到结果，即使 rerank 分数低于5.0也使用
+                        if not best or re_reranked[0]["scores"]["rerank"] > best["scores"]["rerank"]:
+                            best = re_reranked[0]
                         logger.info("[HybridRetriever] 重新检索到 %s 结果: rerank=%.1f",
                                      cn, best["scores"]["rerank"])
+                    else:
+                        # rerank 失败时，直接用 hybrid 分数最高的结果
+                        logger.info("[HybridRetriever] %s 重新检索 rerank 失败，使用 hybrid 排序结果", cn)
+                        if not best:
+                            best = re_top[0]
+                            logger.info("[HybridRetriever] %s 使用 hybrid 保底结果: hybrid=%.4f",
+                                         cn, best["scores"]["hybrid"])
 
             if not best:
                 logger.warning("[HybridRetriever] 缺失公司 '%s' 无法补入", cn)
@@ -466,6 +519,63 @@ class HybridRetriever:
         logger.info("[HybridRetriever] 保底后最终覆盖: %s", ", ".join(final_covered))
         return result[:top_n]
 
+    def _ensure_numeric_data_coverage(self, reranked, all_scored, mentioned_companies):
+        """确保每家公司的结果中至少有一条包含数字型财务数据
+
+        对于对比查询，如果某家公司的所有结果都不含关键财务数字（如'亿元'+'数字'），
+        则从 all_scored 中补充含数据的文档块。
+        """
+        if not mentioned_companies:
+            return reranked
+
+        # 营收相关关键词（更精确，避免匹配到利润总额等非营收数据）
+        revenue_keywords = ["营业收入为", "营业收入达", "营收为", "营收达",
+                            "营业收入人民币", "营业收入达到", "全年营业收入"]
+
+        # 按公司分组检查
+        company_results = {}
+        for r in reranked:
+            cn = r["company_name"]
+            if cn not in company_results:
+                company_results[cn] = []
+            company_results[cn].append(r)
+
+        reranked_keys = set(r["parent_key"] for r in reranked)
+        supplements = []
+
+        for cn in mentioned_companies:
+            results_for_company = company_results.get(cn, [])
+            if not results_for_company:
+                continue
+
+            # 检查是否已有含营收数据的结果
+            has_revenue_data = False
+            for r in results_for_company:
+                text = r.get("parent_text", "")
+                if any(kw in text for kw in revenue_keywords):
+                    has_revenue_data = True
+                    break
+
+            if not has_revenue_data:
+                # 从 all_scored 中查找含营收数据的文档块
+                logger.info("[HybridRetriever] 公司 '%s' 结果中无营收数据，尝试补充", cn)
+                for cand in all_scored:
+                    if cand["company_name"] != cn or cand["parent_key"] in reranked_keys:
+                        continue
+                    text = cand.get("parent_text", "")
+                    if any(kw in text for kw in revenue_keywords):
+                        supplements.append(cand)
+                        reranked_keys.add(cand["parent_key"])
+                        logger.info("[HybridRetriever] 公司 '%s' 补充含营收数据文档块: rerank=%.1f | pk=%s",
+                                     cn, cand["scores"].get("rerank", 0), cand["parent_key"])
+                        break
+
+        if supplements:
+            reranked = list(reranked) + supplements
+            logger.info("[HybridRetriever] 营收数据保底补充 %d 条", len(supplements))
+
+        return reranked
+
     @staticmethod
     def _normalize_scores(results, score_key):
         if not results:
@@ -503,6 +613,12 @@ class HybridRetriever:
         vector_w = weights["vector"]
         logger.info("[HybridRetriever] 检索权重: intent=%s, bm25=%.1f, vector=%.1f",
                      intent or "default", bm25_w, vector_w)
+        logger.info("[HybridRetriever] 向量检索结果数: %d, BM25检索结果数: %d",
+                     len(vector_results), len(bm25_results))
+        # 详细输出 BM25 检索结果
+        for i, r in enumerate(bm25_results[:3]):
+            logger.info("[HybridRetriever]   BM25原始 #%d: bm25=%.4f | pk=%s | 来源: %s | 页码: %s",
+                         i + 1, r["scores"].get("bm25", 0), r["parent_key"], r["source_file"], r["pages"])
 
         vector_results = self._normalize_scores(vector_results, "vector")
         bm25_results = self._normalize_scores(bm25_results, "bm25")
@@ -548,6 +664,12 @@ class HybridRetriever:
 
         logger.info("[HybridRetriever] 去重后合并结果数: %d", len(merged))
 
+        # 统计重叠情况
+        vec_only = sum(1 for item in merged.values() if item["scores"].get("vector_norm", 0) > 0 and item["scores"].get("bm25_norm", 0) == 0)
+        bm25_only = sum(1 for item in merged.values() if item["scores"].get("bm25_norm", 0) > 0 and item["scores"].get("vector_norm", 0) == 0)
+        both = sum(1 for item in merged.values() if item["scores"].get("vector_norm", 0) > 0 and item["scores"].get("bm25_norm", 0) > 0)
+        logger.info("[HybridRetriever] 合并统计: 仅向量=%d, 仅BM25=%d, 双重叠=%d", vec_only, bm25_only, both)
+
         for pk, item in merged.items():
             v_norm = item["scores"].get("vector_norm", 0.0)
             b_norm = item["scores"].get("bm25_norm", 0.0)
@@ -555,7 +677,19 @@ class HybridRetriever:
             item["scores"]["hybrid"] = round(hybrid_score, 4)
 
         sorted_results = sorted(merged.values(), key=lambda x: x["scores"]["hybrid"], reverse=True)
+
+        # 确保仅 BM25 的结果不被完全截断：至少保留 top 3 条仅 BM25 结果
         top_results = sorted_results[:HYBRID_TOP_K]
+        bm25_only_in_top = sum(1 for r in top_results if r["scores"].get("bm25_norm", 0) > 0 and r["scores"].get("vector_norm", 0) == 0)
+        logger.info("[HybridRetriever] top_%d 中仅BM25结果数: %d (总仅BM25: %d)", HYBRID_TOP_K, bm25_only_in_top, bm25_only)
+        if bm25_only_in_top == 0 and bm25_only > 0:
+            # 从剩余结果中补充 top 3 条仅 BM25 结果
+            bm25_only_results = [r for r in sorted_results[HYBRID_TOP_K:] if r["scores"].get("bm25_norm", 0) > 0 and r["scores"].get("vector_norm", 0) == 0]
+            for r in bm25_only_results[:3]:
+                top_results.append(r)
+            logger.info("[HybridRetriever] 补充 %d 条仅 BM25 结果（防止 BM25 贡献被截断）", min(3, len(bm25_only_results)))
+        elif bm25_only_in_top > 0:
+            logger.info("[HybridRetriever] top_%d 中已有 %d 条仅 BM25 结果，无需补充", HYBRID_TOP_K, bm25_only_in_top)
 
         logger.info("[HybridRetriever] 混合融合完成，取 top_%d 结果", HYBRID_TOP_K)
         for i, r in enumerate(top_results):
@@ -730,28 +864,101 @@ class HybridRetriever:
             key_terms = f"{year_str} {key_terms}".strip()
             logger.info("[HybridRetriever] 子查询加入年份信息: '%s'", year_str)
         all_merged = []
-        per_company = max(5, HYBRID_TOP_K // len(mentioned_companies))
+        # 对比查询每家公司取更多候选，避免含关键数据的文档块被截断
+        per_company = max(10, HYBRID_TOP_K)
+        companies_with_results = set()
         for cn in mentioned_companies:
             sub_query = f"{cn} {key_terms}"
             logger.info("[HybridRetriever] 对比子查询: '%s'", sub_query)
             merged = self._search_single_company(sub_query, cn, intent="comparison")
             if merged:
-                all_merged.extend(merged[:per_company])
-                logger.info("[HybridRetriever] 公司 '%s' 子查询返回 %d 条结果", cn, len(merged[:per_company]))
+                # 统计截断前 BM25 独有条目数
+                bm25_only_count = sum(1 for r in merged if r["scores"].get("bm25_norm", 0) > 0 and r["scores"].get("vector_norm", 0) == 0)
+                vec_only_count = sum(1 for r in merged if r["scores"].get("vector_norm", 0) > 0 and r["scores"].get("bm25_norm", 0) == 0)
+                both_count = sum(1 for r in merged if r["scores"].get("vector_norm", 0) > 0 and r["scores"].get("bm25_norm", 0) > 0)
+                truncated = merged[:per_company]
+                bm25_only_in_truncated = sum(1 for r in truncated if r["scores"].get("bm25_norm", 0) > 0 and r["scores"].get("vector_norm", 0) == 0)
+                logger.info("[HybridRetriever] 公司 '%s' 合并统计: 总=%d, 仅向量=%d, 仅BM25=%d, 双重叠=%d",
+                             cn, len(merged), vec_only_count, bm25_only_count, both_count)
+                logger.info("[HybridRetriever] 公司 '%s' 截断取 %d 条: 仅BM25=%d",
+                             cn, per_company, bm25_only_in_truncated)
+
+                # 保底机制：检查截断结果是否包含关键财务数据
+                # 如果截断结果中不含数字型数据，从后续结果中补充含数字的文档块
+                has_numeric_data = any(
+                    any(c.isdigit() for c in r.get("parent_text", "")[:500] if c)
+                    and any(kw in r.get("parent_text", "") for kw in ["亿元", "万元", "人民币", "增长", "收入为", "收入达"])
+                    for r in truncated
+                )
+                if not has_numeric_data and len(merged) > per_company:
+                    # 从截断后的结果中查找含数字的文档块
+                    numeric_supplements = []
+                    for r in merged[per_company:]:
+                        text = r.get("parent_text", "")
+                        if any(c.isdigit() for c in text[:500]) and any(kw in text for kw in ["亿元", "万元", "人民币", "增长", "收入为", "收入达"]):
+                            numeric_supplements.append(r)
+                            if len(numeric_supplements) >= 2:
+                                break
+                    if numeric_supplements:
+                        truncated.extend(numeric_supplements)
+                        logger.info("[HybridRetriever] 公司 '%s' 补充 %d 条含关键财务数据的文档块",
+                                     cn, len(numeric_supplements))
+
+                all_merged.extend(truncated)
+                companies_with_results.add(cn)
+                logger.info("[HybridRetriever] 公司 '%s' 子查询返回 %d 条结果", cn, len(truncated))
             else:
-                logger.warning("[HybridRetriever] 公司 '%s' 子查询无结果", cn)
+                logger.warning("[HybridRetriever] 公司 '%s' 子查询无结果，尝试简化查询重试", cn)
+                # 子查询无结果时，尝试用更简化的关键词重试
+                simplified_terms = key_terms
+                for year in (extracted_years or []):
+                    simplified_terms = simplified_terms.replace(year, "").strip()
+                if simplified_terms and simplified_terms != key_terms:
+                    retry_query = f"{cn} {simplified_terms}"
+                    logger.info("[HybridRetriever] 简化重试: '%s'", retry_query)
+                    retry_merged = self._search_single_company(retry_query, cn, intent="comparison")
+                    if retry_merged:
+                        all_merged.extend(retry_merged[:per_company])
+                        companies_with_results.add(cn)
+                        logger.info("[HybridRetriever] 公司 '%s' 简化重试返回 %d 条结果", cn, len(retry_merged[:per_company]))
+                    else:
+                        logger.warning("[HybridRetriever] 公司 '%s' 简化重试仍无结果", cn)
+                else:
+                    logger.warning("[HybridRetriever] 公司 '%s' 无法简化查询", cn)
         if not all_merged:
             logger.warning("[HybridRetriever] 对比查询所有子查询均无结果")
             return []
         all_merged.sort(key=lambda x: x["scores"]["hybrid"], reverse=True)
-        candidates = all_merged[:HYBRID_TOP_K]
-        logger.info("[HybridRetriever] 对比查询合并候选数: %d", len(candidates))
-        reranked, all_scored = self._llm_rerank(query, candidates, top_n=top_n)
+        # 对比查询候选数量：每家公司至少保留 per_company 条，避免含关键数据的文档块被截断
+        comparison_candidates_limit = max(HYBRID_TOP_K, len(mentioned_companies) * per_company)
+        # 截断候选时确保每家已有结果的公司至少保留1条
+        candidates = []
+        seen_companies_in_candidates = set()
+        # 先按分数取 top，但保证每家公司至少1条
+        for r in all_merged:
+            if len(candidates) >= comparison_candidates_limit:
+                break
+            cn = r["company_name"]
+            if cn not in seen_companies_in_candidates:
+                candidates.append(r)
+                seen_companies_in_candidates.add(cn)
+            elif len(candidates) < comparison_candidates_limit:
+                candidates.append(r)
+        logger.info("[HybridRetriever] 对比查询合并候选数: %d (覆盖公司: %s)", len(candidates), ", ".join(seen_companies_in_candidates))
+        # 对比查询模式下，top_n 至少为 公司数*2，确保每家公司至少2条结果
+        comparison_top_n = max(top_n, len(mentioned_companies) * 2)
+        if comparison_top_n > top_n:
+            logger.info("[HybridRetriever] 对比查询调整 top_n: %d -> %d (公司数=%d)", top_n, comparison_top_n, len(mentioned_companies))
+        reranked, all_scored = self._llm_rerank(query, candidates, top_n=comparison_top_n)
         coverage_set = set(mentioned_companies)
         reranked = self._ensure_company_coverage(
             reranked, all_scored, coverage_set, top_n,
             query=query, key_terms=key_terms
         )
+
+        # 关键数据保底补充：检查每家公司的结果中是否包含数字型财务数据
+        # 如果某家公司所有结果都不含关键数据，从 all_scored 中补充含数据的文档块
+        reranked = self._ensure_numeric_data_coverage(reranked, all_scored, mentioned_companies)
         for r in reranked:
             r["scores"]["confidence"] = self._compute_confidence(r["scores"])
         logger.info("[HybridRetriever] ===== 对比查询完成 =====")
@@ -923,9 +1130,26 @@ class RAGGenerator:
     def _build_context(self, retrieved_results):
         logger.info("[RAGGenerator] 开始构建 LLM 上下文，检索结果数: %d", len(retrieved_results))
 
-        context_parts = []
+        # 识别所有涉及的公司
+        all_companies = set(r.get("company_name", "未知公司") for r in retrieved_results)
+
+        # 日志：打印每条检索结果的内容摘要
+        for i, r in enumerate(retrieved_results):
+            company = r.get("company_name", "未知公司")
+            source_file = r.get("source_file", "未知来源")
+            pages = r.get("pages", [])
+            text = r.get("parent_text", "")
+            pages_str = f"第{pages[0]}-{pages[-1]}页" if pages and len(pages) >= 2 else (
+                f"第{pages[0]}页" if pages else "页码未知")
+            text_preview = text[:150].replace("\n", " ") + ("..." if len(text) > 150 else "")
+            logger.info("[RAGGenerator]   上下文片段 #%d: 公司=%s | 来源=%s | %s | 文本=%s",
+                         i + 1, company, source_file, pages_str, text_preview)
+
+        # 第一轮：确保每家公司至少1条内容进入上下文
+        company_added = set()
+        priority_parts = []
+        remaining_parts = []
         total_tokens = 0
-        used_count = 0
 
         for i, r in enumerate(retrieved_results):
             source_file = r.get("source_file", "未知来源")
@@ -933,7 +1157,6 @@ class RAGGenerator:
             company = r.get("company_name", "未知公司")
             confidence = r.get("scores", {}).get("confidence", "unknown")
             rerank = r.get("scores", {}).get("rerank", 0.0)
-            hybrid = r.get("scores", {}).get("hybrid", 0.0)
             text = r.get("parent_text", "")
 
             pages_str = f"第{pages[0]}-{pages[-1]}页" if pages and len(pages) >= 2 else (
@@ -941,30 +1164,41 @@ class RAGGenerator:
             )
 
             chunk_tokens = len(ENCODING.encode(text))
-            logger.info("[RAGGenerator]   片段 #%d: %s %s | tokens=%d | rerank=%.1f | confidence=%s",
-                         i + 1, source_file, pages_str, chunk_tokens, rerank, confidence)
+            header = f"\n【来源{i + 1}】{company} | {source_file} | {pages_str} | 置信度: {confidence} | 重排分: {rerank}\n"
+            entry = {"header": header, "text": text, "tokens": chunk_tokens, "company": company, "index": i + 1}
 
+            if company not in company_added:
+                priority_parts.append(entry)
+                company_added.add(company)
+            else:
+                remaining_parts.append(entry)
+
+        # 第二轮：按优先级构建上下文（先保证每家公司至少1条，再填充剩余）
+        context_parts = []
+        used_count = 0
+        all_entries = priority_parts + remaining_parts
+
+        for entry in all_entries:
+            chunk_tokens = entry["tokens"]
             if total_tokens + chunk_tokens > self.MAX_CONTEXT_TOKENS:
                 remaining = self.MAX_CONTEXT_TOKENS - total_tokens
                 if remaining > 200:
-                    truncated = ENCODING.decode(ENCODING.encode(text)[:remaining])
-                    header = f"\n【来源{i + 1}】{company} | {source_file} | {pages_str} | 置信度: {confidence} | 重排分: {rerank}\n"
-                    context_parts.append(header + truncated)
+                    truncated = ENCODING.decode(ENCODING.encode(entry["text"])[:remaining])
+                    context_parts.append(entry["header"] + truncated)
                     total_tokens = self.MAX_CONTEXT_TOKENS
                     used_count += 1
-                    logger.info("[RAGGenerator]   片段 #%d 截断至 %d tokens（已达上限）", i + 1, remaining)
+                    logger.info("[RAGGenerator]   片段 #%d 截断至 %d tokens（已达上限）", entry["index"], remaining)
                 else:
-                    logger.info("[RAGGenerator]   片段 #%d 跳过（剩余空间不足: %d tokens）", i + 1, remaining)
+                    logger.info("[RAGGenerator]   片段 #%d 跳过（剩余空间不足: %d tokens）", entry["index"], remaining)
                 break
             else:
-                header = f"\n【来源{i + 1}】{company} | {source_file} | {pages_str} | 置信度: {confidence} | 重排分: {rerank}\n"
-                context_parts.append(header + text)
+                context_parts.append(entry["header"] + entry["text"])
                 total_tokens += chunk_tokens
                 used_count += 1
 
         context = "\n---\n".join(context_parts)
-        logger.info("[RAGGenerator] 上下文构建完成: 使用 %d/%d 个片段，总 tokens=%d",
-                     used_count, len(retrieved_results), total_tokens)
+        logger.info("[RAGGenerator] 上下文构建完成: 使用 %d/%d 个片段，总 tokens=%d，覆盖公司: %s",
+                     used_count, len(retrieved_results), total_tokens, ", ".join(company_added))
         return context, used_count
 
     def _build_prompt(self, query, context, conversation_context=""):

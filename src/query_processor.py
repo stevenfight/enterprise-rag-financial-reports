@@ -86,11 +86,14 @@ REWRITE_PROMPT_TEMPLATE = """你是一个专业的查询改写专家，擅长对
 - 保持查询简洁，不要过度扩展（如不要将"中芯国际"扩展为"中芯国际集成电路制造有限公司"）
 - 只补全缺失的关键信息（隐含的公司名、年份、指标名），不要添加冗余修饰
 - 改写后的查询应比原始查询更精确，但长度不应超过原始查询的2倍
+- 如果用户查询是简短的追问（如"那联通呢"、"还有呢"、"利润呢"），必须结合对话上下文补全公司名、年份、指标等隐含信息
+
+{context_section}
 
 请按以下步骤进行推理：
 1. 识别查询中提到的公司名称，保持简称形式（如"中芯国际"不要扩展为全称），如果没有明确提到但有上下文暗示，请补全简称
 2. 识别查询中涉及的年份或时间范围，如果没有明确提到但有上下文暗示，请补全
-3. 分析查询是否有隐含信息需要补全（例如"去年营收"应补全为具体年份和公司名简称）
+3. 分析查询是否有隐含信息需要补全（例如"去年营收"应补全为具体年份和公司名简称，"那联通呢"应结合上下文补全为完整查询）
 4. 判断查询是否为复合问题，如果是则拆解为多个子问题
 5. 对原始查询进行改写，使其更加明确、完整、简洁，便于语义检索
 
@@ -203,11 +206,18 @@ class QueryProcessor:
 
         return intent, confidence, reasoning
 
-    def _rewrite_query(self, query):
+    def _rewrite_query(self, query, conversation_context=""):
         """使用思维链进行查询改写"""
         logger.info("[QueryProcessor] 开始查询改写，原始查询: '%s'", query)
 
-        prompt = REWRITE_PROMPT_TEMPLATE.format(query=query)
+        # 构建上下文部分
+        if conversation_context:
+            context_section = f"以下是对话上下文：\n{conversation_context}\n\n请结合上下文信息对当前查询进行改写，补全隐含的公司名、年份、指标等信息。"
+            logger.info("[QueryProcessor] 查询改写使用对话上下文，长度: %d 字符", len(conversation_context))
+        else:
+            context_section = "（无对话上下文）"
+
+        prompt = REWRITE_PROMPT_TEMPLATE.format(query=query, context_section=context_section)
         content = self._call_llm(prompt)
         parsed = self._parse_json_from_response(content)
 
@@ -224,12 +234,13 @@ class QueryProcessor:
 
         return rewritten_query, sub_queries, extracted_companies, extracted_years, reasoning
 
-    def process(self, query):
+    def process(self, query, conversation_context=""):
         """
         处理用户查询，返回意图识别和改写结果
 
         参数:
             query: 用户原始查询文本
+            conversation_context: 对话上下文字符串（来自 ConversationManager.get_context_string()）
 
         返回:
             dict: 包含意图、改写结果、子问题、提取实体等信息的字典
@@ -275,7 +286,7 @@ class QueryProcessor:
             return result
 
         rewritten_query, sub_queries, extracted_companies, extracted_years, rewrite_reasoning = \
-            self._rewrite_query(query)
+            self._rewrite_query(query, conversation_context)
 
         cot_reasoning = (
             f"【意图识别推理】{intent_reasoning}\n"

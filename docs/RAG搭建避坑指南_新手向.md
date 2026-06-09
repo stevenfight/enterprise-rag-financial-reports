@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
 # RAG搭建避坑指南（新手向）
 # 编码: UTF-8
-# 更新轮次: 第二轮
+# 更新轮次: 第三轮
 
 ---
 
-# RAG 搭建避坑指南：新手最容易踩的 10 个坑
+# RAG 搭建避坑指南：新手最容易踩的 12 个坑
 
-> 本文总结了在企业年报 RAG 问答系统搭建过程中遇到的 10 个典型问题，以及 8 条经过实战验证的设计原则。每个坑都包含「现象 → 根因 → 解决方案」的完整链路，适合刚接触 RAG 的开发者避坑参考。
+> 本文总结了在企业年报 RAG 问答系统搭建过程中遇到的 12 个典型问题，以及 8 条经过实战验证的设计原则。每个坑都包含「现象 → 根因 → 解决方案」的完整链路，适合刚接触 RAG 的开发者避坑参考。
 
 ---
 
@@ -323,7 +323,82 @@ return result[:top_n]
 
 ---
 
-## 二、8 条 RAG 系统设计原则
+### 坑11：对比查询候选截断导致关键数据缺失（第三轮新增）
+
+**现象**：对比查询"三家运营商营收对比"时，中国电信和中国移动的营收数据均未返回，仅中国联通有数据。
+
+**根因链路**：
+1. 3家公司各20条子查询结果，合并后共60条
+2. 按 hybrid 分数排序后，取 `candidates = all_merged[:HYBRID_TOP_K]`，即前20条
+3. 中国电信含营收数字的文档块 hybrid 分数较低（0.12~0.21），排名#10、#16、#20
+4. 第20条刚好被截断，导致电信营收块未进入重排候选
+5. 即使进入候选，rerank 后只取 top_n=6，低分文档块也被排除
+
+**避免方法**：
+1. **增大 per_company**：从 `max(5, HYBRID_TOP_K // N)` 改为 `max(10, HYBRID_TOP_K)`
+2. **增大总候选上限**：新增 `comparison_candidates_limit = max(HYBRID_TOP_K, N * per_company)`
+3. **修复候选构建逻辑**：`elif len(candidates) < HYBRID_TOP_K` 改为 `< comparison_candidates_limit`
+4. **营收数据保底补充**：rerank 后检查每家公司结果是否含营收数据，不含则从全部候选中补充
+
+```python
+# 修复前：总候选上限固定为 HYBRID_TOP_K=20
+candidates = all_merged[:HYBRID_TOP_K]  # 60条 -> 截断为20条
+
+# 修复后：总候选上限动态计算
+per_company = max(10, HYBRID_TOP_K)  # 3家公司时每条至少20条
+comparison_candidates_limit = max(HYBRID_TOP_K, len(mentioned_companies) * per_company)
+candidates = all_merged[:comparison_candidates_limit]  # 60条 -> 保留60条
+```
+
+> **关键教训**：多公司对比查询时，总候选上限必须大于 `N * per_company`，否则子查询结果会被截断，导致关键数据丢失。
+
+---
+
+### 坑12：查询改写忽略对话上下文导致指代消解失败（第三轮新增）
+
+**现象**：用户先问"中国移动2024年营收是多少"，然后追问"那联通呢"，系统无法理解"联通"指"中国联通"，也无法继承"2024年营收"的上下文。
+
+**根因**：查询改写 `_rewrite_query()` 方法未接收对话上下文，改写 Prompt 中缺少历史信息，LLM 无法补全指代。
+
+**避免方法**：**查询改写时传入 conversation_context，在 Prompt 中注入对话历史**。
+
+```python
+# 修复前：查询改写忽略上下文
+def _rewrite_query(self, query):
+    prompt = REWRITE_PROMPT_TEMPLATE.format(query=query)
+    # "那联通呢" 改写后仍为 "联通"，丢失公司和年份信息
+
+# 修复后：查询改写结合上下文
+def _rewrite_query(self, query, conversation_context=""):
+    if conversation_context:
+        context_section = f"## 历史对话上下文\n{conversation_context}\n\n请结合以上对话历史..."
+    else:
+        context_section = "## 历史对话上下文\n（无对话上下文）"
+    
+    prompt = REWRITE_PROMPT_TEMPLATE.format(
+        context_section=context_section,
+        query=query
+    )
+    # "那联通呢" + 历史上下文 -> "中国联通2024年营收"
+```
+
+**Prompt 模板改造**：
+
+```python
+REWRITE_PROMPT_TEMPLATE = """你是一位财务查询优化专家...
+
+{context_section}
+
+原始查询：{query}
+
+请改写..."""
+```
+
+> **关键教训**：多轮对话场景中，查询改写必须结合对话历史，否则指代消解（"那"、"它"、"这家公司"）无法正确完成。
+
+---
+
+## 二、RAG 系统设计原则（10条）
 
 ### 原则1：Small-to-Big 是 RAG 的最佳分块策略
 
@@ -367,12 +442,25 @@ return result[:top_n]
 - 只补全缺失的关键信息（年份、指标名）
 - 改写结果用于意图识别，检索用原始查询
 - 改写后长度不超过原始查询的 2 倍
+- **多轮对话时传入 conversation_context，补全指代信息**（第三轮新增）
 
 ### 原则8：置信度以 gte-rerank-v2 重排分数为主要判断依据
 
 - hybrid 经过归一化后分数普遍偏低，不利于分类
 - gte-rerank-v2 重排的 relevance_score(0.0-1.0) 映射为 0-10 评分，更接近人类对相关性的判断
 - 建议：rerank >= 8 → high，>= 5 → medium，< 5 → low/hybrid 辅助
+
+### 原则9：对比查询候选数量必须充足（第三轮新增）
+
+- `per_company` 不能过小，建议 `max(10, HYBRID_TOP_K)`
+- 总候选上限必须大于 `N * per_company`，避免关键数据被截断
+- 重排后检查每家公司结果是否包含目标数据（如营收数据），不含则补充
+
+### 原则10：检索日志必须包含内容预览（第三轮新增）
+
+- 每条检索结果打印内容摘要（公司名、来源、分数、文本前80字符）
+- 方便快速定位某家公司数据缺失的原因
+- 营收数据保底补充时打印补充日志，便于追踪
 
 ---
 
@@ -390,13 +478,17 @@ return result[:top_n]
 | 坑8 | PDF >200 页解析失败 | API 限制的分布/分片策略 |
 | 坑9 | 置信度全是「低」 | 基于实际数据分布设阈值 |
 | 坑10 | 保底追加被截掉 | 排序后 top_n 截断验证 |
+| 坑11 | 对比查询候选截断 | 总候选上限必须大于 N * per_company |
+| 坑12 | 查询改写忽略对话上下文 | 多轮对话必须传入 conversation_context |
 
 ---
 
-> 这 10 个坑大多是「事后看来很简单，但当时排查了半天」的类型。RAG 系统搭建是一个「细节决定成败」的过程，每个环节都可能成为瓶颈。希望这份指南能让你少走弯路。
+> 这 12 个坑大多是「事后看来很简单，但当时排查了半天」的类型。RAG 系统搭建是一个「细节决定成败」的过程，每个环节都可能成为瓶颈。希望这份指南能让你少走弯路。
 
 ---
 
 **第二轮 模型升级更新**: 本指南撰写时的 LLM 逐条重排方案已替换为 gte-rerank-v2 批量重排，坑2（LLM 重排评分异常）和坑9（置信度全是低）的问题在专用重排模型下已大幅缓解。Embedding 已升级为 text-embedding-v3 (1024维)，生成模型升级为 qwen-max。新增: 混合检索权重自适应、BM25 词典外部化、专用 Prompt、api_service.py 集成 QueryProcessor。详见 `openspec/changes/model-upgrade/` 目录下的 SDD 文档。
 
 **第二轮 质量与健壮性增强**: 新增代码去重 (src/utils.py 公共工具函数)、API 超时控制、对话记忆 (ConversationManager 多轮对话)、BM25 财经自定义词典 (27个术语)、表格文本预处理。详见 `openspec/changes/quality-robustness-enhancement/` 目录下的 SDD 文档。
+
+**第三轮 对比查询数据覆盖修复**: 新增对比查询候选数量优化（per_company 增大、comparison_candidates_limit 总候选上限）、营收数据保底补充（_ensure_numeric_data_coverage）、检索上下文片段日志、查询改写支持对话上下文（REWRITE_PROMPT_TEMPLATE 新增 {context_section}）、Streamlit 对话历史同步。详见 `openspec/changes/quality-robustness-enhancement/` 目录下的 SDD 文档。

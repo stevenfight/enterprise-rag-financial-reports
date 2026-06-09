@@ -276,6 +276,7 @@ def main():
 
     if prompt := st.chat_input("请输入您的问题...") or example_query:
         st.session_state.chat_history.append({"role": "user", "content": prompt})
+        st.session_state.conversation_manager.add_message("user", prompt)
 
         with st.chat_message("user"):
             st.markdown(prompt)
@@ -289,7 +290,8 @@ def main():
                 with st.status("🔍 正在进行意图识别与查询改写...", expanded=False) as status:
                     try:
                         t0 = time.time()
-                        query_info = st.session_state.query_processor.process(prompt)
+                        conversation_context = st.session_state.conversation_manager.get_context_string(max_turns=3)
+                        query_info = st.session_state.query_processor.process(prompt, conversation_context)
                         elapsed = time.time() - t0
                         status.update(label=f"意图识别完成 ({elapsed:.1f}s)", state="complete")
 
@@ -311,9 +313,21 @@ def main():
                                 "sources": [],
                                 "query_info": query_info,
                             })
+                            st.session_state.conversation_manager.add_message("assistant", default_reply)
                             return
 
-                        search_query = prompt
+                        # 使用改写后的查询进行检索
+                        # 注意：对比查询不使用改写查询，因为 _search_comparison 会自动拆分子查询，
+                        # 改写查询会导致子查询中出现重复关键词
+                        if (query_info.get("rewritten_query")
+                                and query_info["rewritten_query"] != prompt
+                                and query_info.get("intent") != "comparison"):
+                            search_query = query_info["rewritten_query"]
+                            logger.info("[Streamlit] 使用改写查询进行检索: '%s' (原始: '%s')", search_query, prompt)
+                        else:
+                            search_query = prompt
+                            if query_info.get("intent") == "comparison":
+                                logger.info("[Streamlit] 对比查询使用原始查询进行检索（改写查询仅用于提取实体）")
 
                         if not actual_company and query_info.get("extracted_companies"):
                             extracted = query_info["extracted_companies"]
@@ -371,6 +385,7 @@ def main():
                         top_n=top_n,
                         mentioned_companies=mentioned_companies,
                         intent=query_intent,
+                        extracted_years=query_info.get("extracted_years") if query_info else None,
                     )
                     elapsed = time.time() - t0
                     status.update(label=f"答案生成完成 ({elapsed:.1f}s)", state="complete")
@@ -393,6 +408,11 @@ def main():
             "sources": result.get("sources", []),
             "query_info": query_info,
         })
+        # 同步写入对话管理器（截断过长回答，保留关键信息）
+        answer_summary = result.get("answer", "")
+        if len(answer_summary) > 200:
+            answer_summary = answer_summary[:200] + "..."
+        st.session_state.conversation_manager.add_message("assistant", answer_summary)
 
 
 if __name__ == "__main__":

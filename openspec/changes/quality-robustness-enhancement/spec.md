@@ -10,10 +10,13 @@
 - **BM25 财经词典**: jieba 加载财经领域自定义词典，提升关键词检索精度
 - **表格检索优化**: 对表格 Markdown 文本做结构化预处理，提升 Embedding 质量
 - **代码质量**: 魔法数字常量化、来源摘要中移除无效的 `rerank_reasoning` 字段
+- **对比查询优化**: 增大候选数量避免关键数据被截断，新增营收数据保底补充机制
+- **查询改写增强**: 支持对话上下文传入，补全隐含的公司名、年份、指标等信息
+- **检索日志增强**: 上下文片段内容预览，方便定位数据缺失问题
 
 ## Impact
 - Affected specs: 无（新变更）
-- Affected code: `src/retrieval.py`, `src/query_processor.py`, `src/api_service.py`, `src/ingestion.py`, `app_streamlit.py`, `src/utils.py`(新增), `config/financial_dict.txt`(新增)
+- Affected code: `src/retrieval.py`, `src/query_processor.py`, `src/api_service.py`, `src/ingestion.py`, `app_streamlit.py`, `src/utils.py`(新增), `config/financial_dict.txt`(新增), `src/conversation.py`(新增)
 
 ---
 
@@ -81,6 +84,69 @@
 #### Scenario: 普通文本不受影响
 - **WHEN** 子块文本不包含表格格式
 - **THEN** 文本保持原样，不做任何预处理
+
+### Requirement: 对比查询候选数量优化
+对比查询模式下，系统 SHALL 增大每家公司候选数量和总候选上限，避免含关键财务数据的文档块被截断。
+
+#### Scenario: 每家公司候选数量
+- **WHEN** 对比查询涉及 N 家公司
+- **THEN** 每家公司至少取 `max(10, HYBRID_TOP_K)` 条候选
+
+#### Scenario: 总候选上限
+- **WHEN** 对比查询合并 N 家公司的子查询结果
+- **THEN** 总候选上限为 `max(HYBRID_TOP_K, N * per_company)`，确保所有公司候选都能进入重排
+
+#### Scenario: 候选构建逻辑修复
+- **WHEN** 构建候选列表时，某家公司第一条结果已加入
+- **THEN** 该公司后续结果在总候选数未达上限前均可加入，不因 `HYBRID_TOP_K` 被过早截断
+
+### Requirement: 营收数据保底补充
+对比查询重排后，系统 SHALL 检查每家公司的结果是否包含营收数据，如不含则从全部候选中补充。
+
+#### Scenario: 营收数据检测
+- **WHEN** 重排后某家公司的结果中不含"营业收入为"、"营业收入达"、"营收为"等关键词
+- **THEN** 系统标记该公司需要补充营收数据
+
+#### Scenario: 营收数据补充
+- **WHEN** 某家公司结果中无营收数据
+- **THEN** 从全部候选（含未进入重排的）中查找第一条含营收关键词的文档块，追加到结果中
+
+### Requirement: 检索上下文片段日志
+系统 SHALL 在构建上下文时打印每条检索结果的内容摘要，方便定位数据缺失问题。
+
+#### Scenario: 上下文片段日志
+- **WHEN** 调用 `_build_context` 方法
+- **THEN** 日志中打印每条上下文片段的公司名、来源文件、分数和文本前 80 字符
+
+### Requirement: 查询改写支持对话上下文
+查询改写 SHALL 支持传入对话上下文，补全用户查询中隐含的公司名、年份、指标等信息。
+
+#### Scenario: 上下文依赖查询改写
+- **WHEN** 用户先问"中国移动2024年营收是多少"，然后追问"那联通呢"
+- **THEN** 改写后的查询为"中国联通2024年营收"，而非仅"联通"
+
+#### Scenario: 无上下文时正常改写
+- **WHEN** 用户查询无对话上下文
+- **THEN** 查询改写正常执行，不依赖上下文信息
+
+### Requirement: Streamlit 对话历史同步
+Streamlit 界面 SHALL 将用户和助手的消息同步写入对话管理器，确保对话历史完整。
+
+#### Scenario: 用户消息记录
+- **WHEN** 用户在 Streamlit 界面提交查询
+- **THEN** 调用 `conversation_manager.add_message("user", prompt)` 记录用户消息
+
+#### Scenario: 助手消息记录
+- **WHEN** 系统生成答案后
+- **THEN** 调用 `conversation_manager.add_message("assistant", answer_summary)` 记录助手消息
+
+#### Scenario: 域外问题拦截时记录
+- **WHEN** 用户查询被判定为域外问题
+- **THEN** 系统仍记录用户消息和拦截回复到对话历史
+
+#### Scenario: 对比查询检索策略
+- **WHEN** 用户发起对比查询（如"三家运营商营收对比"）
+- **THEN** 检索时使用原始查询而非改写查询，避免改写查询丢失公司列表信息
 
 ---
 

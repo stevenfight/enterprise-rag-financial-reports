@@ -147,8 +147,47 @@ def build_bm25_index(child_chunks):
     import jieba
     from rank_bm25 import BM25Okapi
 
+    # 强制重新初始化 jieba，确保用户词典生效
+    jieba.re_initialized = False
     dict_path = Path(__file__).resolve().parent.parent / "config" / "financial_dict.txt"
+    print(f"    [BM25构建] 加载财务词典: {dict_path}", flush=True)
+    print(f"    [BM25构建] 词典文件存在: {dict_path.exists()}", flush=True)
     jieba.load_userdict(str(dict_path))
+
+    # 验证词典是否生效
+    test_tokens = list(jieba.cut("营业收入"))
+    print(f"    [BM25构建] 词典加载后分词测试: '营业收入' -> {test_tokens}", flush=True)
+    if "营业收入" not in test_tokens:
+        print(f"    [BM25构建] 警告: 财务词典未生效，'营业收入'被分词为: {test_tokens}，尝试强制加载", flush=True)
+        jieba.add_word("营业收入", freq=1000, tag="n")
+        jieba.add_word("归母净利润", freq=1000, tag="n")
+        jieba.add_word("扣非净利润", freq=1000, tag="n")
+        jieba.add_word("同比增长", freq=1000, tag="n")
+        jieba.add_word("主营业务收入", freq=1000, tag="n")
+        jieba.add_word("营业总收入", freq=1000, tag="n")
+        jieba.add_word("资产负债率", freq=1000, tag="n")
+        jieba.add_word("净资产收益率", freq=1000, tag="n")
+        jieba.add_word("经营活动现金流", freq=1000, tag="n")
+        jieba.add_word("自由现金流", freq=1000, tag="n")
+        jieba.add_word("综合毛利率", freq=1000, tag="n")
+        jieba.add_word("销售毛利率", freq=1000, tag="n")
+        jieba.add_word("研发费用", freq=1000, tag="n")
+        jieba.add_word("现金分红", freq=1000, tag="n")
+        jieba.add_word("移动用户", freq=1000, tag="n")
+        jieba.add_word("宽带用户", freq=1000, tag="n")
+        jieba.add_word("5G用户", freq=1000, tag="n")
+
+    test_tokens2 = list(jieba.cut("营业收入"))
+    print(f"    [BM25构建] 最终分词验证: '营业收入' -> {test_tokens2}", flush=True)
+
+    # 额外验证：对包含"营业收入"的子块抽样检查分词
+    sample_count = 0
+    for c in child_chunks:
+        if "营业收入" in c["text"] and sample_count < 3:
+            tokens = list(jieba.cut(c["text"]))
+            has_full = "营业收入" in tokens
+            print(f"    [BM25构建] 抽样验证 pk={c.get('parent_key', 'N/A')}: '营业收入'完整词={has_full}, 分词片段={tokens[:15]}...", flush=True)
+            sample_count += 1
 
     tokenized_corpus = []
     for c in child_chunks:
@@ -156,6 +195,12 @@ def build_bm25_index(child_chunks):
         tokenized_corpus.append(tokens)
 
     bm25 = BM25Okapi(tokenized_corpus)
+
+    # 构建后验证：检查索引中"营业收入"完整词的文档数
+    yingye_shouru_count = sum(1 for df in bm25.doc_freqs if "营业收入" in df)
+    yingye_count = sum(1 for df in bm25.doc_freqs if "营业" in df)
+    print(f"    [BM25构建] 索引验证: '营业收入'完整词文档数={yingye_shouru_count}, '营业'文档数={yingye_count}", flush=True)
+
     return bm25
 
 
