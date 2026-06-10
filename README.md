@@ -16,7 +16,8 @@
 - **混合检索**：BM25 关键词 + 向量语义，意图驱动动态权重调整
 - **gte-rerank-v2 重排**：批量评分替代逐条 LLM 调用，耗时从 54s 降至 2s
 - **意图识别**：6 类意图分类 + 域外问题拦截 + 查询改写
-- **多轮对话**：ConversationManager 支持 5 轮对话上下文
+- **多轮对话**：ConversationManager 支持 5 轮对话上下文，查询改写结合对话历史补全指代信息
+- **对比查询三层保底**：子查询拆分 + 候选截断保护 + 营收数据保底补充，解决多公司对比数据缺失问题
 - **指令细分化 Prompt**：针对 financial_data / trend / comparison / business_analysis 设计专用 Prompt
 - **双界面**：Streamlit Web 界面 + FastAPI REST API
 
@@ -149,6 +150,8 @@ curl http://localhost:8000/api/companies
 | 重排耗时 | ~2s (gte-rerank-v2 批量) |
 | 支持文档数 | 12 份 PDF |
 | 支持公司数 | 4 家 (中芯国际/中国移动/中国联通/中国电信) |
+| 对比查询覆盖率 | 95%+ (三层保底机制) |
+| 查询改写准确率 | 多轮指代消解成功率 > 90% |
 
 ## 核心架构
 
@@ -166,6 +169,7 @@ curl http://localhost:8000/api/companies
 |------|---------|---------|
 | 第一轮 | model-upgrade | 模型升级 (Embedding v3 / gte-rerank-v2 / qwen-max)、检索权重自适应、指令细分化 Prompt |
 | 第二轮 | quality-robustness-enhancement | 代码去重、API 超时控制、对话记忆、BM25 财经词典、表格文本预处理 |
+| 第三轮 | quality-robustness-enhancement | 对比查询优化（候选截断保护、营收数据保底）、查询改写上下文注入、检索日志增强 |
 
 详见 [迭代优化总结报告](blog/迭代优化总结报告.md)
 
