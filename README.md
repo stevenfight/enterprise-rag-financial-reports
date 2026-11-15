@@ -2,6 +2,8 @@
 
 > 基于 RAG 技术的企业年报智能问答系统，支持 12 份 PDF 财报的自然语言问答。
 > 完整搭建笔记见知乎专栏：[《企业级RAG 搭建实战》系列](https://www.zhihu.com/column/c_2046540159613671026)
+>
+> **作者主页**：[suweizhao.com](https://www.suweizhao.com) ｜ 更多项目、完整案例与实测数据
 
 [![Python](https://img.shields.io/badge/Python-3.11-blue)](https://www.python.org/)
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.x-green)](https://fastapi.tiangolo.com/)
